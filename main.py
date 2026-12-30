@@ -7,10 +7,11 @@ import sqlite3
 import subprocess
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(APP_DIR, "data.db")
@@ -29,6 +30,14 @@ def init_db():
     with db() as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS heartbeats (ts INTEGER NOT NULL)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_hb_ts ON heartbeats (ts)")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS wishes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )"""
+        )
         conn.execute(
             """CREATE TABLE IF NOT EXISTS deploys (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -212,3 +221,48 @@ def uptime(hours: int = 24):
         "overall_percent": round(sum(known) / len(known), 2) if known else None,
         "buckets": buckets,
     }
+
+
+HARARE = timezone(timedelta(hours=2))  # Africa/Harare is UTC+2 year-round, no DST
+
+
+@app.get("/api/newyear")
+def newyear():
+    now = datetime.now(HARARE)
+    next_ny = datetime(now.year + 1, 1, 1, tzinfo=HARARE)
+    return {
+        "instance": INSTANCE,
+        "server_time": datetime.now(timezone.utc).isoformat(),
+        "next_new_year": next_ny.isoformat(),
+        "timezone": "Africa/Harare (+02:00)",
+    }
+
+
+class Wish(BaseModel):
+    name: str = Field(default="Anonymous", max_length=30)
+    text: str = Field(min_length=1, max_length=200)
+
+
+@app.get("/api/wishes")
+def list_wishes(limit: int = 50):
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, name, text, created_at FROM wishes ORDER BY id DESC LIMIT ?",
+            (max(1, min(limit, 200)),),
+        ).fetchall()
+    return {"instance": INSTANCE, "wishes": [dict(r) for r in rows]}
+
+
+@app.post("/api/wishes", status_code=201)
+def add_wish(wish: Wish):
+    text = wish.text.strip()
+    name = wish.name.strip() or "Anonymous"
+    if not text:
+        raise HTTPException(status_code=422, detail="Wish text cannot be empty")
+    created = datetime.now(timezone.utc).isoformat()
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO wishes (name, text, created_at) VALUES (?,?,?)", (name, text, created)
+        )
+        new_id = cur.lastrowid
+    return {"id": new_id, "name": name, "text": text, "created_at": created, "instance": INSTANCE}
